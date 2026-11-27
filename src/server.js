@@ -2880,8 +2880,6 @@ const apiRouter = express.Router();
 
 const publicExactPaths = new Set([
   '/health',
-  '/analytics/collect',
-  '/analytics/heartbeat',
   '/verify-address',
   '/submit-order',
   '/api/shipping/generate-usps-label',
