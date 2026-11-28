@@ -1,0 +1,3 @@
+timestamp,session_id,ip_address,country,region,city,location,source,landing_path,browser,os,device_type,device_name,language,timezone,screen,viewport,user_agent,notes
+2026-11-28T01:09:36.319Z,1b7f4935aad2bcee80189ffa9b6fd8d1,40.77.177.143,US,Washington,,"Washington, US",direct,/,Chrome,Windows,desktop,Windows PC,en-US,America/Los_Angeles,800x600,1024x569,"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.7680.165 Safari/537.36",
+2026-11-28T09:14:56.130Z,9524e7c0c5054e99db73b4063910d7b3,198.37.118.148,US,,,US,Direct,/sell/,Firefox,Windows,desktop,Windows PC,en-US,America/Chicago,1920x1080,1920x983,Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0,Left page after 2s (tab/window close)
