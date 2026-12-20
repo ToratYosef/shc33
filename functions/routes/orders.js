@@ -1,6 +1,7 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const { randomBytes, createHash, timingSafeEqual } = require('node:crypto');
 const { resolveUspsServiceAndWeightByDeviceCount, buildTrackingUrl } = require('../helpers/shipengine');
 const EMAIL_DISPLAY_NAME = 'SecondHandCell Orders';
 // Updated: Added DELETE endpoint for shipping address
@@ -1000,7 +1001,7 @@ function createOrdersRouter({
     const labelRecords = { [labelKey]: labelRecord };
     const labelIds = buildLabelIdList(labelRecords);
     const hasActive = Object.values(labelRecords).some((entry) =>
-      entry && entry.id ? !isLabelPendingVoid(entry) : false
+      entry && entry.id ? isLabelPendingVoid(entry) : false
     );
 
     return {
@@ -1025,26 +1026,19 @@ function createOrdersRouter({
 
   function findActiveLabelForCarrier(order = {}, preferredKey = null) {
     const labels = cloneShipEngineLabelMap(order.shipEngineLabels);
-
-    if (
-      preferredKey &&
-      hasUsableLabelData(labels[preferredKey]) &&
-      !isLabelPendingVoid(labels[preferredKey])
-    ) {
-      return labels[preferredKey];
-    }
-
-    const activeLabel = Object.values(labels).find(
-      (entry) => hasUsableLabelData(entry) && !isLabelPendingVoid(entry)
-    );
-
+    // Never return an outbound kit or return-to-customer label in checkout.
+    const inboundKeys = [...new Set([preferredKey, 'ups', 'usps', 'inbound', 'email', 'primary'].filter(Boolean))];
+    const inboundRecords = inboundKeys.map((key) => labels[key]).filter(hasUsableLabelData);
+    const activeLabel = inboundRecords.find((entry) => isLabelPendingVoid(entry) && (entry.downloadUrl || entry.labelDownloadUrl));
     if (activeLabel) {
-      return activeLabel;
+      return { ...activeLabel, downloadUrl: activeLabel.downloadUrl || activeLabel.labelDownloadUrl };
     }
+    // Do not fall back to a stale top-level PDF for an explicitly voided record.
+    if (inboundRecords.length && !inboundRecords.some(isLabelPendingVoid)) return null;
 
     if (
       (order.shipEngineLabelId || order.trackingNumber || order.uspsLabelUrl || order.upsLabelUrl) &&
-      !isLabelPendingVoid(order)
+      isLabelPendingVoid({ status: order.labelVoidStatus || 'active' })
     ) {
       return {
         id: order.shipEngineLabelId,
@@ -1066,7 +1060,7 @@ function createOrdersRouter({
   function assertLabelGenerationAllowed(order = {}, carrierName = 'shipping') {
     const labels = cloneShipEngineLabelMap(order.shipEngineLabels);
     const activeExistingLabel = Object.values(labels).find(
-      (entry) => entry && entry.id && !isLabelPendingVoid(entry)
+      (entry) => entry && entry.id && isLabelPendingVoid(entry)
     );
 
     if (activeExistingLabel) {
@@ -2392,6 +2386,68 @@ function createOrdersRouter({
     }
   });
 
+  const hashReceiptToken = (token) => createHash('sha256').update(token).digest('hex');
+  function matchesReceiptToken(order, token) {
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return false;
+    const saved = order?.confirmationTokenHash;
+    if (typeof saved !== 'string' || !/^[a-f0-9]{64}$/.test(saved)) return false;
+    return timingSafeEqual(Buffer.from(saved, 'hex'), Buffer.from(hashReceiptToken(token), 'hex'));
+  }
+
+  async function getVerifiedCustomer(req) {
+    const header = String(req.headers?.authorization || '').trim();
+    if (!/^Bearer\s+\S+$/i.test(header)) return null;
+    try {
+      return await admin.auth().verifyIdToken(header.replace(/^Bearer\s+/i, ''));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function hasOrderAccess(req, order, { allowReceipt = false } = {}) {
+    if (allowReceipt && matchesReceiptToken(order, req.body?.confirmationToken)) return true;
+    const customer = await getVerifiedCustomer(req);
+    if (!customer?.uid) return false;
+    if (order.userId && customer.uid === order.userId) return true;
+    const customerEmail = String(customer.email || '').trim().toLowerCase();
+    const orderEmail = String(order.shippingInfo?.email || '').trim().toLowerCase();
+    // Older guest orders were not associated with a UID; require a verified email.
+    if ((!order.userId || order.userId === 'guest') && customer.email_verified === true && customerEmail && customerEmail === orderEmail) return true;
+    return Boolean((await resolvedAuthenticateAdminRequest(req))?.ok);
+  }
+
+  function publicOrderView(order) {
+    const { confirmationTokenHash, ...safeOrder } = order;
+    return safeOrder;
+  }
+
+  router.post('/order-confirmation-label', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const orderId = String(req.body?.orderId || '').trim();
+      if (!orderId || orderId.includes('/')) return res.status(400).json({ error: 'Order ID required.' });
+      const snap = await ordersCollection.doc(orderId).get();
+      const order = snap.exists ? snap.data() : null;
+      // Do not reveal whether a private order exists to an unauthorized caller.
+      if (!order || !(await hasOrderAccess(req, order, { allowReceipt: true }))) {
+        return res.status(403).json({ error: 'Unable to access this order label. Use your confirmation email or sign in.' });
+      }
+      const key = order.labelDeliveryMethod === 'ups' ? 'ups'
+        : order.labelDeliveryMethod === 'usps' ? 'usps'
+        : order.upsLabelUrl ? 'ups' : order.uspsLabelUrl ? 'usps' : null;
+      const label = findActiveLabelForCarrier(order, key);
+      return res.json({
+        orderId,
+        autoLabelStatus: label?.downloadUrl ? 'generated' : 'not_generated',
+        labelDownloadUrl: label?.downloadUrl || null,
+        trackingNumber: label?.trackingNumber || null,
+      });
+    } catch (err) {
+      console.error('Error retrieving order confirmation label:', err);
+      return res.status(500).json({ error: 'Unable to retrieve the shipping label.' });
+    }
+  });
+
   router.get('/orders/:id', async (req, res) => {
     try {
       const docRef = ordersCollection.doc(req.params.id);
@@ -2399,7 +2455,10 @@ function createOrdersRouter({
       if (!doc.exists) {
         return res.status(404).json({ error: 'Order not found' });
       }
-      res.json({ id: doc.id, ...doc.data() });
+      const order = { id: doc.id, ...doc.data() };
+      if (!(await hasOrderAccess(req, order))) return res.status(403).json({ error: 'Access denied.' });
+      res.set('Cache-Control', 'no-store');
+      res.json(publicOrderView(order));
     } catch (err) {
       console.error('Error fetching single order:', err);
       res.status(500).json({ error: 'Failed to fetch order' });
@@ -2413,12 +2472,17 @@ function createOrdersRouter({
         return res.status(400).json({ error: 'User ID is required.' });
       }
 
+      const customer = await getVerifiedCustomer(req);
+      if (!customer?.uid || (customer.uid !== userId && !(await resolvedAuthenticateAdminRequest(req))?.ok)) {
+        return res.status(403).json({ error: 'Access denied.' });
+      }
       const snapshot = await ordersCollection
         .where('userId', '==', userId)
         .orderBy('createdAt', 'desc')
         .get();
-      const orders = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+      const orders = snapshot.docs.map((doc) => publicOrderView({ id: doc.id, ...doc.data() }));
 
+      res.set('Cache-Control', 'no-store');
       res.json(orders);
     } catch (err) {
       console.error("Error fetching user's orders:", err);
@@ -2441,6 +2505,13 @@ function createOrdersRouter({
       ) {
         return res.status(400).json({ error: 'Invalid order data' });
       }
+
+      const customer = await getVerifiedCustomer(req);
+      if (customer?.uid) orderData.userId = customer.uid;
+      else delete orderData.userId;
+      const confirmationToken = randomBytes(32).toString('hex');
+      delete orderData.confirmationToken;
+      delete orderData.confirmationTokenHash;
 
       const normalizeAmount = (value) => {
         const numeric = Number(value);
@@ -2892,6 +2963,27 @@ function createOrdersRouter({
         html: adminEmailHtml,
       };
 
+      const submitterMetadata = buildSubmitterMetadata(req, orderData?.submitterContext);
+      if (!submitterMetadata.submitterIpAddress) {
+        console.warn(`[SUBMIT_ORDER][${requestId}] warning orderId=${orderId} reason=missing_submitter_ip`);
+      } else {
+        console.log(
+          `[SUBMIT_ORDER][${requestId}] metadata orderId=${orderId} ip=${submitterMetadata.submitterIpAddress} browser=${submitterMetadata.submitterBrowser || 'unknown'} deviceType=${submitterMetadata.submitterDeviceType || 'unknown'} os=${submitterMetadata.submitterOs || 'unknown'}`
+        );
+      }
+
+      const toSave = {
+        ...orderData,
+        ...submitterMetadata,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        status: newOrderStatus,
+        id: orderId,
+        confirmationTokenHash: hashReceiptToken(confirmationToken),
+        ...(autoLabelDraft?.orderFields || {}),
+      };
+      await writeOrderBoth(orderId, toSave);
+
+      try {
       const notificationPromises = [
         transporter.sendMail(customerMailOptions),
         transporter.sendMail(adminMailOptions),
@@ -2938,24 +3030,9 @@ function createOrdersRouter({
           console.error('Unexpected order notification error:', notificationError);
         });
 
-      const submitterMetadata = buildSubmitterMetadata(req, orderData?.submitterContext);
-      if (!submitterMetadata.submitterIpAddress) {
-        console.warn(`[SUBMIT_ORDER][${requestId}] warning orderId=${orderId} reason=missing_submitter_ip`);
-      } else {
-        console.log(
-          `[SUBMIT_ORDER][${requestId}] metadata orderId=${orderId} ip=${submitterMetadata.submitterIpAddress} browser=${submitterMetadata.submitterBrowser || 'unknown'} deviceType=${submitterMetadata.submitterDeviceType || 'unknown'} os=${submitterMetadata.submitterOs || 'unknown'}`
-        );
+      } catch (notificationError) {
+        console.error('Order saved; notification scheduling failed:', notificationError);
       }
-
-      const toSave = {
-        ...orderData,
-        ...submitterMetadata,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        status: newOrderStatus,
-        id: orderId,
-        ...(autoLabelDraft?.orderFields || {}),
-      };
-      await writeOrderBoth(orderId, toSave);
 
       const responseOrderView = { ...(orderData || {}), ...(autoLabelDraft?.orderFields || {}) };
       const preferredLabelKey = responseOrderView?.upsLabelUrl
@@ -2971,10 +3048,11 @@ function createOrdersRouter({
       const responsePayload = {
         message: 'Order submitted',
         orderId,
+        confirmationToken,
         autoLabelStatus: autoLabelDraft?.autoLabelStatus || 'not_generated',
         warnings: autoLabelDraft?.autoLabelWarnings || [],
-        labelDownloadUrl: generatedLabelForResponse?.downloadUrl || null,
-        trackingNumber: generatedLabelForResponse?.trackingNumber || null,
+        labelDownloadUrl: autoLabelDraft?.orderFields?.upsLabelUrl || autoLabelDraft?.orderFields?.uspsLabelUrl || generatedLabelForResponse?.downloadUrl || null,
+        trackingNumber: autoLabelDraft?.orderFields?.trackingNumber || generatedLabelForResponse?.trackingNumber || null,
         labelId: generatedLabelForResponse?.id || null,
         carrierCode:
           generatedLabelForResponse?.carrierCode ||
@@ -2987,6 +3065,7 @@ function createOrdersRouter({
       };
 
       console.log(`[SUBMIT_ORDER][${requestId}] success orderId=${orderId} durationMs=${Date.now() - startedAt}`);
+      res.set('Cache-Control', 'no-store');
       res.status(201).json(responsePayload);
     } catch (err) {
       console.error(`[SUBMIT_ORDER][${requestId}] failure durationMs=${Date.now() - startedAt}`, err?.stack || err);
@@ -3008,6 +3087,10 @@ function createOrdersRouter({
       }
 
       const order = { id: doc.id, ...doc.data() };
+      if (!(await hasOrderAccess(req, order, { allowReceipt: true }))) {
+        return res.status(403).json({ error: 'Unable to access this order label.' });
+      }
+      res.set('Cache-Control', 'no-store');
       const existingLabel = findActiveLabelForCarrier(order, 'usps');
       if (existingLabel) {
         return res.json({
@@ -3015,7 +3098,7 @@ function createOrdersRouter({
           orderId,
           labelDownloadUrl: existingLabel.downloadUrl || null,
           trackingNumber: existingLabel.trackingNumber || null,
-          carrier: 'USPS',
+          carrier: (existingLabel.carrierCode || order.labelCarrierCode || '').includes('ups') ? 'UPS' : 'USPS',
           carrierCode: existingLabel.carrierCode || order.labelCarrierCode || null,
           serviceCode: existingLabel.serviceCode || order.labelServiceCode || null,
           labelId: existingLabel.id || null,
@@ -3085,6 +3168,10 @@ function createOrdersRouter({
       }
 
       const order = { id: doc.id, ...doc.data() };
+      if (!(await hasOrderAccess(req, order, { allowReceipt: true }))) {
+        return res.status(403).json({ error: 'Unable to access this order label.' });
+      }
+      res.set('Cache-Control', 'no-store');
       const existingLabel = findActiveLabelForCarrier(order, 'ups');
       if (existingLabel) {
         return res.json({
@@ -3092,7 +3179,7 @@ function createOrdersRouter({
           orderId,
           labelDownloadUrl: existingLabel.downloadUrl || null,
           trackingNumber: existingLabel.trackingNumber || null,
-          carrier: 'UPS',
+          carrier: (existingLabel.carrierCode || order.labelCarrierCode || '').includes('ups') ? 'UPS' : 'USPS',
           carrierCode: existingLabel.carrierCode || order.labelCarrierCode || null,
           serviceCode: existingLabel.serviceCode || order.labelServiceCode || null,
           labelId: existingLabel.id || null,

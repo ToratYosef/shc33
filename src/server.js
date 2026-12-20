@@ -127,7 +127,7 @@ function sanitizeForApiLog(value, depth = 0) {
     const out = {};
     for (const [key, entry] of Object.entries(value)) {
       const normalizedKey = String(key).toLowerCase();
-      if (API_LOG_REDACT_KEYS.has(normalizedKey) || normalizedKey.includes('password') || normalizedKey.includes('secret') || normalizedKey.includes('token')) {
+      if (API_LOG_REDACT_KEYS.has(normalizedKey) || normalizedKey.includes('password') || normalizedKey.includes('secret') || normalizedKey.includes('token') || /^(?:labeldownloadurl|labelurl|upslabelurl|uspslabelurl|downloadurl|pdfurl)$/.test(normalizedKey)) {
         out[key] = '[REDACTED]';
       } else {
         out[key] = sanitizeForApiLog(entry, depth + 1);
@@ -2882,6 +2882,7 @@ const publicExactPaths = new Set([
   '/health',
   '/verify-address',
   '/submit-order',
+  '/order-confirmation-label',
   '/api/shipping/generate-usps-label',
   '/api/shipping/generate-ups-label',
   '/email-support',
@@ -2893,9 +2894,9 @@ apiRouter.use((req, res, next) => {
   if (req.method === 'OPTIONS') {
     return next();
   }
-  const path = req.path;
+  const path = req.path.toLowerCase().replace(/\/$/, '') || '/';
   const isPublic =
-    publicExactPaths.has(path) ||
+    (publicExactPaths.has(path) && (path !== '/order-confirmation-label' || req.method === 'POST')) ||
     publicPrefixPaths.some((prefix) => path.startsWith(prefix));
   if (isPublic) {
     return optionalAuth(req, res, next);
